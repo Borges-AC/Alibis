@@ -5,16 +5,39 @@ class PrivacyService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final FirebaseAuth _auth = FirebaseAuth.instance;
 
-  // Adicionar um contato confiável
+  // Adicionar um contato confiável por UID
   Future<void> addTrustedContact(String contactUid) async {
     final user = _auth.currentUser;
     if (user == null) return;
 
-    await _firestore.collection('users').doc(user.uid).update({
+    await _firestore.collection('users').doc(user.uid).set({
       'trustedContacts': FieldValue.arrayUnion([contactUid])
-    });
-    
-    // Opcional: Notificar o outro usuário ou adicionar reciprocidade dependendo da regra de negócio
+    }, SetOptions(merge: true));
+  }
+
+  // Adicionar um contato confiável buscando pelo e-mail
+  Future<bool> addTrustedContactByEmail(String email) async {
+    final user = _auth.currentUser;
+    if (user == null) return false;
+
+    final cleanEmail = email.trim().toLowerCase();
+    if (cleanEmail == user.email?.toLowerCase()) {
+      throw Exception('Você não pode adicionar a si mesmo como contato confiável.');
+    }
+
+    final query = await _firestore
+        .collection('users')
+        .where('email', isEqualTo: cleanEmail)
+        .limit(1)
+        .get();
+
+    if (query.docs.isEmpty) {
+      throw Exception('Nenhum usuário encontrado com o e-mail "$cleanEmail".');
+    }
+
+    final targetUid = query.docs.first.id;
+    await addTrustedContact(targetUid);
+    return true;
   }
 
   // Remover um contato confiável

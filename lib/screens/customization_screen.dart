@@ -1,15 +1,48 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart';
 
-class CustomizationScreen extends StatelessWidget {
+class CustomizationScreen extends StatefulWidget {
   const CustomizationScreen({super.key});
+
+  @override
+  State<CustomizationScreen> createState() => _CustomizationScreenState();
+}
+
+class _CustomizationScreenState extends State<CustomizationScreen> {
+  @override
+  void initState() {
+    super.initState();
+    _loadPreferences();
+  }
+
+  Future<void> _loadPreferences() async {
+    final preferences = await SharedPreferences.getInstance();
+    animationsNotifier.value =
+        preferences.getBool('interface_animations') ?? true;
+    highContrastNotifier.value = preferences.getBool('high_contrast') ?? false;
+  }
+
+  Future<void> _setPreference(
+    String key,
+    bool value,
+    ValueNotifier<bool> notifier,
+  ) async {
+    notifier.value = value;
+    if (mounted) setState(() {});
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setBool(key, value);
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('CUSTOMIZAR', style: GoogleFonts.shareTech(letterSpacing: 2)),
+        title: Text(
+          'CUSTOMIZAR',
+          style: GoogleFonts.shareTech(letterSpacing: 2),
+        ),
         centerTitle: true,
       ),
       body: ListView(
@@ -22,9 +55,21 @@ class CustomizationScreen extends StatelessWidget {
             builder: (context, currentMode, _) {
               return SegmentedButton<ThemeMode>(
                 segments: const [
-                  ButtonSegment(value: ThemeMode.light, icon: Icon(Icons.light_mode), label: Text('Claro')),
-                  ButtonSegment(value: ThemeMode.dark, icon: Icon(Icons.dark_mode), label: Text('Escuro')),
-                  ButtonSegment(value: ThemeMode.system, icon: Icon(Icons.settings_brightness), label: Text('Auto')),
+                  ButtonSegment(
+                    value: ThemeMode.light,
+                    icon: Icon(Icons.light_mode),
+                    label: Text('Claro'),
+                  ),
+                  ButtonSegment(
+                    value: ThemeMode.dark,
+                    icon: Icon(Icons.dark_mode),
+                    label: Text('Escuro'),
+                  ),
+                  ButtonSegment(
+                    value: ThemeMode.system,
+                    icon: Icon(Icons.settings_brightness),
+                    label: Text('Auto'),
+                  ),
                 ],
                 selected: {currentMode},
                 onSelectionChanged: (Set<ThemeMode> newSelection) {
@@ -33,7 +78,7 @@ class CustomizationScreen extends StatelessWidget {
               );
             },
           ),
-          
+
           const SizedBox(height: 32),
           _buildSectionTitle(context, 'COR DE DESTAQUE'),
           const SizedBox(height: 16),
@@ -58,14 +103,21 @@ class CustomizationScreen extends StatelessWidget {
             'Animações de Interface',
             'Suaviza transições entre telas',
             Icons.auto_awesome,
-            true,
+            animationsNotifier.value,
+            (value) => _setPreference(
+              'interface_animations',
+              value,
+              animationsNotifier,
+            ),
           ),
           _buildOptionTile(
             context,
             'Modo de Alto Contraste',
             'Melhora a visibilidade de textos',
             Icons.contrast,
-            false,
+            highContrastNotifier.value,
+            (value) =>
+                _setPreference('high_contrast', value, highContrastNotifier),
           ),
         ],
       ),
@@ -110,10 +162,12 @@ class CustomizationScreen extends StatelessWidget {
                         color: color.withValues(alpha: 0.4),
                         blurRadius: 10,
                         spreadRadius: 2,
-                      )
+                      ),
                   ],
                 ),
-                child: isSelected ? const Icon(Icons.check, color: Colors.white) : null,
+                child: isSelected
+                    ? const Icon(Icons.check, color: Colors.white)
+                    : null,
               ),
               const SizedBox(height: 8),
               Text(
@@ -130,16 +184,20 @@ class CustomizationScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildOptionTile(BuildContext context, String title, String subtitle, IconData icon, bool initialValue) {
+  Widget _buildOptionTile(
+    BuildContext context,
+    String title,
+    String subtitle,
+    IconData icon,
+    bool value,
+    ValueChanged<bool> onChanged,
+  ) {
     return ListTile(
       contentPadding: EdgeInsets.zero,
       leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
       title: Text(title, style: GoogleFonts.inter(fontWeight: FontWeight.w600)),
       subtitle: Text(subtitle, style: GoogleFonts.inter(fontSize: 12)),
-      trailing: Switch(
-        value: initialValue,
-        onChanged: (val) {},
-      ),
+      trailing: Switch(value: value, onChanged: onChanged),
     );
   }
 }

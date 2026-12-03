@@ -1,8 +1,11 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import '../services/video_service.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'dart:async';
+import '../services/evidence_service.dart';
 import 'video_player_screen.dart';
+import '../widgets/evidence_thumbnail.dart';
 
 class VideoGalleryScreen extends StatefulWidget {
   const VideoGalleryScreen({super.key});
@@ -12,36 +15,73 @@ class VideoGalleryScreen extends StatefulWidget {
 }
 
 class _VideoGalleryScreenState extends State<VideoGalleryScreen> {
-  final VideoService _videoService = VideoService();
-  List<FileSystemEntity> _videos = [];
-  bool _isLoading = true;
+  final EvidenceService _evidenceService = EvidenceService();
+
+  Future<void> _renameEvidence(EvidenceVideo evidence) async {
+    final controller = TextEditingController(
+      text: evidence.displayName ?? 'Evidência ${evidence.id}',
+    );
+    String? name;
+    try {
+      name = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Renomear vídeo'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 80,
+            decoration: const InputDecoration(
+              labelText: 'Nome da evidência',
+              hintText: 'Ex: Evidência do dia 17',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.pop(dialogContext, controller.text.trim()),
+              child: const Text('Salvar'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      Timer(const Duration(milliseconds: 350), controller.dispose);
+    }
+    if (!mounted || name == null || name.isEmpty) return;
+
+    try {
+      await FirebaseFirestore.instance
+          .collection('evidencias')
+          .doc(evidence.id)
+          .set({'display_name': name}, SetOptions(merge: true));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Nome do vídeo atualizado.'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Não foi possível renomear o vídeo: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    _loadVideos();
-  }
-
-  Future<void> _loadVideos() async {
-    final videos = await _videoService.getLocalVideos();
-    if (mounted) {
-      setState(() {
-        _videos = videos;
-        _isLoading = false;
-      });
-    }
-  }
-
-  Future<void> _deleteVideo(File file) async {
-    final success = await _videoService.deleteVideo(file.path);
-    if (success) {
-      _loadVideos();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Vídeo excluído')),
-        );
-      }
-    }
   }
 
   @override
@@ -51,28 +91,41 @@ class _VideoGalleryScreenState extends State<VideoGalleryScreen> {
     return Scaffold(
       backgroundColor: colorScheme.surface,
       appBar: AppBar(
-        title: Text('GALERIA DE VÍDEOS', style: GoogleFonts.shareTech(letterSpacing: 2)),
+        title: Text(
+          'GALERIA DE VÍDEOS',
+          style: GoogleFonts.shareTech(letterSpacing: 2),
+        ),
         backgroundColor: Colors.transparent,
         elevation: 0,
         centerTitle: true,
       ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _videos.isEmpty
-              ? Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.video_library_outlined, size: 64, color: colorScheme.onSurface.withOpacity(0.1)),
-                      const SizedBox(height: 16),
-                      Text(
-                        'Nenhum vídeo encontrado',
-                        style: GoogleFonts.inter(color: colorScheme.onSurface.withOpacity(0.5)),
-                      ),
-                    ],
-                  ),
-                )
-              : GridView.builder(
+      body:
+          FirebaseAuth.instance.currentUser?.email?.toLowerCase() !=
+              'alibisdev@gmail.com'
+          ? _buildUnauthorizedState(colorScheme)
+          : StreamBuilder<List<EvidenceVideo>>(
+              stream: _evidenceService.watchVideos(),
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return _buildMessage(
+                    colorScheme,
+                    'Não foi possível carregar as evidências.',
+                    Icons.cloud_off,
+                  );
+                }
+                if (!snapshot.hasData) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                final videos = snapshot.data!;
+                if (videos.isEmpty) {
+                  return _buildMessage(
+                    colorScheme,
+                    'Nenhuma evidência de vídeo encontrada',
+                    Icons.video_library_outlined,
+                  );
+                }
+
+                return GridView.builder(
                   padding: const EdgeInsets.all(24),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: 2,
@@ -80,26 +133,34 @@ class _VideoGalleryScreenState extends State<VideoGalleryScreen> {
                     mainAxisSpacing: 20,
                     childAspectRatio: 0.8,
                   ),
-                  itemCount: _videos.length,
+                  itemCount: videos.length,
                   itemBuilder: (context, index) {
-                    final file = _videos[index] as File;
-                    final fileName = file.path.split(Platform.pathSeparator).last;
-                    
+                    final evidence = videos[index];
+                    final fileName = evidence.displayName?.isNotEmpty == true
+                        ? evidence.displayName!
+                        : 'Evidência ${evidence.id}';
+                    final isProcessing =
+                        evidence.conversionStatus == 'processing';
+                    final hasConversionError =
+                        evidence.conversionStatus == 'error';
+                    final canPlay = evidence.url.isNotEmpty;
+
                     return GestureDetector(
-                      onTap: () {
-                        if (file.path.endsWith('.m4a')) {
-                          // TODO: Implementar player de áudio ou mostrar aviso
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Reprodução de áudio em breve')),
-                          );
-                        } else {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (context) => VideoPlayerScreen(videoFile: file)),
-                          );
-                        }
-                      },
-                      onLongPress: () => _showDeleteDialog(file),
+                      onTap: !canPlay || isProcessing || hasConversionError
+                          ? null
+                          : () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (context) =>
+                                      VideoPlayerScreen.network(
+                                        videoUrl: evidence.url,
+                                        title: fileName,
+                                        isAvi: evidence.isAvi,
+                                      ),
+                                ),
+                              );
+                            },
                       child: Container(
                         decoration: BoxDecoration(
                           color: colorScheme.surfaceContainer,
@@ -108,46 +169,84 @@ class _VideoGalleryScreenState extends State<VideoGalleryScreen> {
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(
-                              file.path.endsWith('.m4a') ? Icons.mic : Icons.play_circle_fill, 
-                              size: 48, 
-                              color: colorScheme.primary
+                            Expanded(
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(12),
+                                child: EvidenceThumbnail(
+                                  url: evidence.url,
+                                  evidenceId: evidence.id,
+                                  isAvi: evidence.isAvi,
+                                  iconSize: 42,
+                                ),
+                              ),
                             ),
-                            const SizedBox(height: 12),
+                            const SizedBox(height: 8),
                             Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
                               child: Text(
                                 fileName,
                                 textAlign: TextAlign.center,
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w500),
+                                style: GoogleFonts.inter(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
+                            ),
+                            Text(
+                              isProcessing
+                                  ? 'Convertendo para MP4...'
+                                  : hasConversionError
+                                  ? 'Falha na conversão'
+                                  : evidence.isAvi &&
+                                        !evidence.hasConvertedVideo
+                                  ? 'Converter no celular'
+                                  : evidence.status,
+                              style: GoogleFonts.inter(
+                                fontSize: 11,
+                                color: colorScheme.primary,
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Renomear vídeo',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.edit_outlined, size: 18),
+                              onPressed: () => _renameEvidence(evidence),
                             ),
                           ],
                         ),
                       ),
                     );
                   },
-                ),
+                );
+              },
+            ),
     );
   }
 
-  void _showDeleteDialog(File file) {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Excluir Vídeo'),
-        content: const Text('Deseja excluir permanentemente este vídeo?'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _deleteVideo(file);
-            },
-            child: const Text('Excluir', style: TextStyle(color: Colors.red)),
+  Widget _buildUnauthorizedState(ColorScheme colorScheme) {
+    return _buildMessage(
+      colorScheme,
+      'Acesso restrito à conta de demonstração.',
+      Icons.lock_outline,
+    );
+  }
+
+  Widget _buildMessage(ColorScheme colorScheme, String message, IconData icon) {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(
+            icon,
+            size: 64,
+            color: colorScheme.onSurface.withValues(alpha: 0.2),
           ),
+          const SizedBox(height: 16),
+          Text(message, textAlign: TextAlign.center),
         ],
       ),
     );

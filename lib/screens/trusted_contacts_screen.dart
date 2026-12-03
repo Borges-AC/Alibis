@@ -1,8 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../services/privacy_service.dart';
 
 class TrustedContactsScreen extends StatefulWidget {
   const TrustedContactsScreen({super.key});
@@ -14,15 +17,37 @@ class TrustedContactsScreen extends StatefulWidget {
 class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
   final _nameController = TextEditingController();
   final _phoneController = TextEditingController();
-  String _selectedApp = 'WhatsApp';
+  final _emailController = TextEditingController();
+  bool _isSaving = false;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _phoneController.dispose();
+    _emailController.dispose();
+    super.dispose();
+  }
 
   Future<void> _addContact() async {
     final name = _nameController.text.trim();
     final phone = _phoneController.text.trim();
+    final enteredEmail = _emailController.text.trim();
+    final email = enteredEmail.toLowerCase();
 
-    if (name.isEmpty || phone.isEmpty) {
+    if (name.split(RegExp(r'\s+')).length < 2 || email.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Por favor, preencha todos os campos')),
+        const SnackBar(
+          content: Text(
+            'Informe o nome completo (nome e sobrenome) e o e-mail.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Informe um e-mail válido.')),
       );
       return;
     }
@@ -30,157 +55,199 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
 
-    await FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('trusted_contacts')
-        .add({
-      'name': name,
-      'phone': phone,
-      'app': _selectedApp,
-      'createdAt': FieldValue.serverTimestamp(),
-    });
+    setState(() => _isSaving = true);
 
-    _nameController.clear();
-    _phoneController.clear();
-    _selectedApp = 'WhatsApp';
-    if (mounted) Navigator.pop(context);
+    try {
+      final firestore = FirebaseFirestore.instance;
+      var query = await firestore
+          .collection('users')
+          .where('email', isEqualTo: email)
+          .limit(1)
+          .get();
+      if (query.docs.isEmpty && enteredEmail != email) {
+        query = await firestore
+            .collection('users')
+            .where('email', isEqualTo: enteredEmail)
+            .limit(1)
+            .get();
+      }
+
+      if (query.docs.isEmpty) {
+        throw Exception(
+          'Nenhuma conta Alibis foi encontrada com esse e-mail. Confira o endereço e tente novamente.',
+        );
+      }
+
+      final linkedUid = query.docs.first.id;
+      if (linkedUid == user.uid) {
+        throw Exception(
+          'Você não pode adicionar sua própria conta como contato.',
+        );
+      }
+
+      final ownerRef = firestore.collection('users').doc(user.uid);
+      final contactRef = ownerRef.collection('trusted_contacts').doc();
+      final batch = firestore.batch();
+      batch.set(ownerRef, {
+        'trustedContacts': FieldValue.arrayUnion([linkedUid]),
+      }, SetOptions(merge: true));
+      batch.set(contactRef, {
+        'name': name,
+        'phone': phone.isEmpty ? null : phone,
+        'email': email,
+        'linkedUid': linkedUid,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      await batch.commit();
+
+      _nameController.clear();
+      _phoneController.clear();
+      _emailController.clear();
+
+      if (mounted) {
+        Navigator.pop(context);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Contato vinculado. Ele poderá receber alertas SOS e acompanhar sua localização ao vivo pelo Alibis.',
+            ),
+            backgroundColor: Colors.green,
+            duration: Duration(seconds: 4),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Erro ao salvar contato: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
   }
 
   void _showAddContactDialog() {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       backgroundColor: Colors.transparent,
       builder: (context) => StatefulBuilder(
-        builder: (context, setModalState) => Container(
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surface,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
-          ),
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(context).viewInsets.bottom + 24,
-            left: 24,
-            right: 24,
-            top: 24,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Novo Contato',
-                style: GoogleFonts.inter(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-                textAlign: TextAlign.center,
+        builder: (context, setModalState) {
+          final mediaQuery = MediaQuery.of(context);
+          final bottomSafeSpace = math.max(
+            mediaQuery.viewInsets.bottom,
+            mediaQuery.padding.bottom,
+          );
+
+          return Container(
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(30),
               ),
-              const SizedBox(height: 20),
-              TextField(
-                controller: _nameController,
-                decoration: InputDecoration(
-                  labelText: 'Nome',
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(15)),
-                  prefixIcon: const Icon(Icons.person_outline),
-                ),
+            ),
+            padding: EdgeInsets.only(
+              bottom: bottomSafeSpace + 32,
+              left: 24,
+              right: 24,
+              top: 24,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Novo Contato de Confiança',
+                    style: GoogleFonts.shareTech(
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Nome completo e e-mail de uma conta Alibis são obrigatórios para receber alertas SOS e acompanhar sua localização ao vivo.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.onSurface.withValues(alpha: 0.6),
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 20),
+                  TextField(
+                    controller: _nameController,
+                    decoration: InputDecoration(
+                      labelText: 'Nome Completo *',
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(15),
+                      ),
+                      prefixIcon: const Icon(Icons.person_outline),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _phoneController,
+                    keyboardType: TextInputType.phone,
+                    decoration: InputDecoration(
+                      labelText: 'Telefone (opcional)',
+                      hintText: 'Ex: 11999999999',
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(15),
+                      ),
+                      prefixIcon: const Icon(Icons.phone_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _emailController,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: InputDecoration(
+                      labelText: 'E-mail da conta Alibis *',
+                      hintText: 'E-mail usado para entrar no Alibis',
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(15),
+                      ),
+                      prefixIcon: const Icon(Icons.email_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 25),
+                  ElevatedButton(
+                    onPressed: _isSaving ? null : _addContact,
+                    style: ElevatedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(52),
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      backgroundColor: Theme.of(context).colorScheme.primary,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(15),
+                      ),
+                    ),
+                    child: _isSaving
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(
+                              color: Colors.white,
+                              strokeWidth: 2,
+                            ),
+                          )
+                        : const Text('Salvar Contato do Alibis'),
+                  ),
+                ],
               ),
-              const SizedBox(height: 15),
-              TextField(
-                controller: _phoneController,
-                keyboardType: TextInputType.phone,
-                decoration: InputDecoration(
-                  labelText: 'Telefone (com DDD)',
-                  hintText: 'Ex: 11999999999',
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(15)),
-                  prefixIcon: const Icon(Icons.phone_outlined),
-                ),
-              ),
-              const SizedBox(height: 20),
-              Text(
-                'Aplicativo de Mensagem Preferido',
-                style: GoogleFonts.inter(fontSize: 14, color: Colors.grey),
-              ),
-              const SizedBox(height: 10),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    _appOption(setModalState, 'WhatsApp', Icons.message, Colors.green),
-                    const SizedBox(width: 8),
-                    _appOption(setModalState, 'Telegram', Icons.send, Colors.blue),
-                    const SizedBox(width: 8),
-                    _appOption(setModalState, 'Snapchat', Icons.snapchat, Colors.yellow[700]!),
-                    const SizedBox(width: 8),
-                    _appOption(setModalState, 'SMS', Icons.textsms, Colors.orange),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 25),
-              ElevatedButton(
-                onPressed: _addContact,
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-                ),
-                child: const Text('Salvar Contato de Emergência'),
-              ),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       ),
     );
-  }
-
-  Widget _appOption(StateSetter setModalState, String name, IconData icon, Color color) {
-    bool isSelected = _selectedApp == name;
-    return GestureDetector(
-      onTap: () => setModalState(() => _selectedApp = name),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? color.withOpacity(0.1) : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: isSelected ? color : Colors.grey.withOpacity(0.3)),
-        ),
-        child: Column(
-          children: [
-            Icon(icon, color: isSelected ? color : Colors.grey),
-            Text(name, style: TextStyle(color: isSelected ? color : Colors.grey, fontSize: 12)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _launchApp(String app, String phone) async {
-    String cleanPhone = phone.replaceAll(RegExp(r'[^0-9]'), '');
-    if (!cleanPhone.startsWith('55') && cleanPhone.length <= 11) {
-      cleanPhone = '55$cleanPhone'; // Assumindo Brasil se não houver código
-    }
-
-    Uri url;
-    if (app == 'WhatsApp') {
-      url = Uri.parse('https://wa.me/$cleanPhone');
-    } else if (app == 'Telegram') {
-      url = Uri.parse('tg://resolve?domain=$cleanPhone'); 
-    } else if (app == 'Snapchat') {
-      url = Uri.parse('snapchat://add/$cleanPhone');
-    } else {
-      url = Uri.parse('sms:$phone');
-    }
-
-    if (await canLaunchUrl(url)) {
-      await launchUrl(url, mode: LaunchMode.externalApplication);
-    } else {
-      // Fallback para SMS se o app não estiver instalado
-      final smsUrl = Uri.parse('sms:$phone');
-      if (await canLaunchUrl(smsUrl)) {
-        await launchUrl(smsUrl);
-      }
-    }
   }
 
   @override
@@ -190,12 +257,16 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text('CONTATOS DE CONFIANÇA', style: GoogleFonts.shareTech(letterSpacing: 2)),
+        title: Text(
+          'CONTATOS DO ALIBIS',
+          style: GoogleFonts.shareTech(letterSpacing: 2),
+        ),
         centerTitle: true,
       ),
-      floatingActionButton: FloatingActionButton(
+      floatingActionButton: FloatingActionButton.extended(
         onPressed: _showAddContactDialog,
-        child: const Icon(Icons.add),
+        icon: const Icon(Icons.person_add),
+        label: const Text('NOVO CONTATO'),
       ),
       body: StreamBuilder<QuerySnapshot>(
         stream: FirebaseFirestore.instance
@@ -213,16 +284,35 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
 
           if (docs.isEmpty) {
             return Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.people_outline, size: 80, color: colorScheme.primary.withValues(alpha: 0.2)),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Nenhum contato adicionado.',
-                    style: GoogleFonts.inter(color: colorScheme.onSurface.withValues(alpha: 0.5)),
-                  ),
-                ],
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 24, 24, 96),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      Icons.shield_outlined,
+                      size: 80,
+                      color: colorScheme.primary.withValues(alpha: 0.2),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Nenhum contato confiável adicionado.',
+                      textAlign: TextAlign.center,
+                      style: GoogleFonts.inter(
+                        color: colorScheme.onSurface.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Toque em "+ NOVO CONTATO" para vincular amigos e familiares.',
+                      textAlign: TextAlign.center,
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        color: colorScheme.onSurface.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             );
           }
@@ -233,7 +323,8 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
             itemBuilder: (context, index) {
               final data = docs[index].data() as Map<String, dynamic>;
               final docId = docs[index].id;
-
+              final String? linkedUid = data['linkedUid'];
+              final String? email = data['email'];
               return Dismissible(
                 key: Key(docId),
                 direction: DismissDirection.endToStart,
@@ -246,7 +337,10 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
                   ),
                   child: const Icon(Icons.delete, color: Colors.white),
                 ),
-                onDismissed: (_) {
+                onDismissed: (_) async {
+                  if (linkedUid != null) {
+                    await PrivacyService().removeTrustedContact(linkedUid);
+                  }
                   FirebaseFirestore.instance
                       .collection('users')
                       .doc(user?.uid)
@@ -259,65 +353,69 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
                   decoration: BoxDecoration(
                     color: colorScheme.surface,
                     borderRadius: BorderRadius.circular(15),
-                    border: Border.all(color: colorScheme.primary.withValues(alpha: 0.1)),
+                    border: Border.all(
+                      color: colorScheme.primary.withValues(alpha: 0.15),
+                    ),
                   ),
                   child: ListTile(
+                    dense: true,
+                    minVerticalPadding: 12,
                     leading: CircleAvatar(
-                      backgroundColor: colorScheme.primary.withValues(alpha: 0.1),
+                      backgroundColor: colorScheme.primary.withValues(
+                        alpha: 0.1,
+                      ),
                       child: Icon(
-                        data['app'] == 'WhatsApp' ? Icons.message :
-                        data['app'] == 'Telegram' ? Icons.send : 
-                        data['app'] == 'Snapchat' ? Icons.snapchat : Icons.person,
+                        Icons.person,
                         color: colorScheme.primary,
                         size: 20,
                       ),
                     ),
                     title: Text(
-                      data['name'] ?? '', 
+                      data['name'] ?? '',
                       style: GoogleFonts.inter(fontWeight: FontWeight.bold),
                       overflow: TextOverflow.ellipsis,
                     ),
-                    subtitle: Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 8,
-                      runSpacing: 4,
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(data['phone'] ?? '', style: GoogleFonts.shareTech()),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: Colors.blue.withOpacity(0.1),
-                            borderRadius: BorderRadius.circular(4),
+                        const SizedBox(height: 2),
+                        if ((data['phone'] ?? '').toString().isNotEmpty)
+                          Text(
+                            data['phone'].toString(),
+                            style: GoogleFonts.shareTech(),
                           ),
-                          child: Text(
-                            data['app'] ?? 'SMS', 
-                            style: const TextStyle(fontSize: 10, color: Colors.blue),
+                        if (email != null && email.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            email,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colorScheme.onSurface.withValues(
+                                alpha: 0.6,
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(
-                            data['app'] == 'WhatsApp' ? Icons.message : Icons.textsms, 
-                            color: data['app'] == 'WhatsApp' ? Colors.green : Colors.orange,
-                            size: 20,
+                        if ((data['phone'] ?? '').toString().isNotEmpty)
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.call,
+                              color: Colors.blue,
+                              size: 20,
+                            ),
+                            onPressed: () async {
+                              final Uri url = Uri.parse('tel:${data['phone']}');
+                              if (await canLaunchUrl(url)) {
+                                await launchUrl(url);
+                              }
+                            },
                           ),
-                          onPressed: () => _launchApp(data['app'] ?? 'SMS', data['phone'] ?? ''),
-                        ),
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.call, color: Colors.blue, size: 20),
-                          onPressed: () async {
-                            final Uri url = Uri.parse('tel:${data['phone']}');
-                            if (await canLaunchUrl(url)) {
-                              await launchUrl(url);
-                            }
-                          },
-                        ),
                       ],
                     ),
                   ),

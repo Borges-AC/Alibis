@@ -1,702 +1,581 @@
+import 'dart:async';
+
+import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:camera/camera.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
-import 'package:qr_flutter/qr_flutter.dart';
-import 'package:network_info_plus/network_info_plus.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_storage/firebase_storage.dart';
-import 'dart:async';
-import 'dart:io';
-import '../main.dart';
+
 import '../services/video_service.dart';
 
 class CameraScreen extends StatefulWidget {
-  final bool silentMode;
-  const CameraScreen({super.key, this.silentMode = false});
+  const CameraScreen({super.key});
 
   @override
   State<CameraScreen> createState() => _CameraScreenState();
 }
 
-enum CameraView { local, scanning, transmitting, remote }
-
-class _CameraScreenState extends State<CameraScreen> {
-  CameraController? _controller;
-  CameraView _currentView = CameraView.local;
-  String? _remoteSessionId;
-  String? _myIp;
-  String? _pairingCode;
-  bool _isRecording = false;
-  Timer? _transmissionTimer;
-  String? _remoteFrameUrl;
-  final TextEditingController _codeController = TextEditingController();
+class _CameraScreenState extends State<CameraScreen>
+    with WidgetsBindingObserver {
   final VideoService _videoService = VideoService();
+  CameraController? _controller;
+  Future<void>? _controllerInitialization;
+  List<CameraDescription> _cameras = [];
+  int _cameraIndex = 0;
+  int _cameraGeneration = 0;
+  bool _isInitializing = false;
+  bool _isRecording = false;
+  bool _isSaving = false;
+  bool _hasMicrophonePermission = false;
+  bool _isAppResumed = true;
+  String? _cameraError;
+  Timer? _recordingTimer;
+  Stopwatch? _recordingClock;
+  Duration _recordingDuration = Duration.zero;
 
   @override
   void initState() {
     super.initState();
-    _checkPermissionsAndInit();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_initializeCamera());
   }
 
-  Future<void> _checkPermissionsAndInit() async {
-    await [Permission.camera, Permission.microphone].request();
-    _initializeLocalCamera();
-  }
-
-  Future<void> _initializeLocalCamera() async {
-    if (cameras.isEmpty) return;
-    
-    // Se já houver um controle ativo, encerra a transmissão anterior antes de re-iniciar
-    await _endTransmission();
-
-    // Alterado para Low: Garante que os frames sejam minúsculos e a transmissão instantânea
-    _controller = CameraController(cameras[0], ResolutionPreset.low, enableAudio: true);
-    try {
-      await _controller!.initialize();
-      if (mounted) {
-        setState(() => _currentView = CameraView.local);
-        if (widget.silentMode) _toggleRecording();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _isAppResumed = true;
+      if (_controller == null && !_isInitializing) {
+        unawaited(_initializeCamera());
       }
-    } catch (e) {
-      debugPrint('Erro ao iniciar câmera: $e');
+    } else {
+      _isAppResumed = false;
+      if (_controller != null) unawaited(_releaseCamera());
     }
   }
 
-  Future<void> _prepareTransmission() async {
-    // 1. Gerar o código primeiro
-    final random = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000)).toString();
-    
-    setState(() {
-      _pairingCode = random;
-      _currentView = CameraView.transmitting;
-    });
-
-    try {
-      final user = FirebaseAuth.instance.currentUser;
-      if (user != null) {
-        // 2. Criar o documento no Firestore
-        await FirebaseFirestore.instance.collection('camera_sessions').doc(_pairingCode).set({
-          'ownerId': user.uid,
-          'ownerName': user.displayName ?? 'Amigo',
-          'active': true,
-          'lastFrameUrl': null,
-          'status': 'conectando',
-          'createdAt': FieldValue.serverTimestamp(),
-          'lastPing': FieldValue.serverTimestamp(),
-        });
-        
-        debugPrint('Sessão criada no Firestore: $_pairingCode');
-        
-        // 3. Iniciar a transmissão
-        _startFrameTransmission();
-      }
-    } catch (e) {
-      debugPrint('Erro ao preparar transmissão: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Falha na conexão: $e')),
-        );
-        _initializeLocalCamera();
-      }
-    }
-  }
-
-  bool _isTransmitting = false;
-
-  Future<void> _transmitFrame() async {
-    if (_pairingCode == null || _isTransmitting) return;
-    if (_controller == null || !_controller!.value.isInitialized) return;
-
-    final docRef = FirebaseFirestore.instance.collection('camera_sessions').doc(_pairingCode);
-
-    try {
-      _isTransmitting = true;
-      
-      // 1. Pulso de vida (Timeout generoso para evitar logs de erro)
-      await docRef.update({
-        'lastPing': FieldValue.serverTimestamp(),
-      }).timeout(const Duration(seconds: 15)).catchError((_){});
-
-      // 2. Captura o Frame
-      if (!mounted || _controller == null || !_controller!.value.isInitialized) return;
-      final XFile image = await _controller!.takePicture().timeout(const Duration(seconds: 15));
-      
-      // 3. Upload (20s)
-      final File file = File(image.path);
-      final bytes = await file.readAsBytes();
-      final ref = FirebaseStorage.instance.ref().child('camera_frames/$_pairingCode.jpg');
-      
-      await ref.putData(bytes, SettableMetadata(
-        contentType: 'image/jpeg', 
-        cacheControl: 'no-cache, max-age=0',
-      )).timeout(const Duration(seconds: 25));
-      
-      final String url = await ref.getDownloadURL();
-      final finalUrl = '$url?t=${DateTime.now().millisecondsSinceEpoch}';
-
-      await docRef.update({
-        'lastFrameUrl': finalUrl,
-        'lastUpdate': FieldValue.serverTimestamp(),
-        'status': 'online',
+  Future<void> _initializeCamera({int? cameraIndex}) async {
+    if (_isInitializing) return;
+    final generation = ++_cameraGeneration;
+    if (mounted) {
+      setState(() {
+        _isInitializing = true;
+        _cameraError = null;
       });
-      
-      if (await file.exists()) await file.delete();
-      
-    } catch (e) {
-      // Log silencioso para não poluir se for apenas uma oscilação de rede
-      if (e.toString().contains('TimeoutException')) {
-        debugPrint('Transmissão: Rede lenta, pulando frame...');
-      } else {
-        debugPrint('Falha crítica na transmissão: $e');
-      }
-      
-      await docRef.update({'status': 'instável'}).catchError((_){});
-    } finally {
-      _isTransmitting = false;
     }
-  }
 
-  void _startFrameTransmission() {
-    _transmissionTimer?.cancel();
-    
-    // Primeira transmissão imediata
-    _transmitFrame();
-
-    // Aumentado para 10 segundos o intervalo entre frames para garantir 
-    // estabilidade total em hardware de entrada como o SM-A145M.
-    _transmissionTimer = Timer.periodic(const Duration(seconds: 10), (timer) {
-      if (_currentView != CameraView.transmitting || !mounted) {
-        timer.cancel();
+    try {
+      final cameraPermission = await Permission.camera.request();
+      if (!cameraPermission.isGranted) {
+        throw _CameraPermissionException(
+          cameraPermission.isPermanentlyDenied
+              ? 'A permissão da câmera está bloqueada. Habilite-a nas configurações do aplicativo.'
+              : 'Permita o acesso à câmera para gravar vídeos.',
+        );
+      }
+      if (generation != _cameraGeneration || !_isAppResumed) {
+        _setInitializationFinished();
         return;
       }
-      _transmitFrame();
-    });
+
+      final microphonePermission = await Permission.microphone.request();
+      _hasMicrophonePermission = microphonePermission.isGranted;
+      if (generation != _cameraGeneration || !_isAppResumed) {
+        _setInitializationFinished();
+        return;
+      }
+
+      final cameras = await availableCameras();
+      if (generation != _cameraGeneration || !_isAppResumed) {
+        _setInitializationFinished();
+        return;
+      }
+      if (cameras.isEmpty) {
+        throw const _CameraPermissionException(
+          'Nenhuma câmera foi encontrada neste dispositivo.',
+        );
+      }
+      _cameras = cameras;
+
+      final rearCameraIndex = cameras.indexWhere(
+        (camera) => camera.lensDirection == CameraLensDirection.back,
+      );
+      final selectedIndex =
+          cameraIndex ?? (rearCameraIndex >= 0 ? rearCameraIndex : 0);
+      _cameraIndex = selectedIndex.clamp(0, cameras.length - 1);
+      await _openCamera(_cameraIndex, generation);
+    } catch (error) {
+      debugPrint('Erro ao preparar câmera: $error');
+      if (mounted && generation == _cameraGeneration) {
+        setState(() {
+          _cameraError = error is _CameraPermissionException
+              ? error.message
+              : 'Não foi possível abrir a câmera. Tente novamente. ($error)';
+          _isInitializing = false;
+        });
+      }
+    }
   }
 
-  bool _isConnecting = false;
-  Future<void> _connectViaCode(String code) async {
-    if (code.length < 6 || _isConnecting) return;
+  void _setInitializationFinished() {
+    if (mounted && _isInitializing) {
+      setState(() => _isInitializing = false);
+    }
+  }
 
-    setState(() {
-      _isConnecting = true;
-      _currentView = CameraView.remote;
-      _remoteSessionId = code;
-    });
+  Future<void> _openCamera(int index, int generation) async {
+    final controller = CameraController(
+      _cameras[index],
+      ResolutionPreset.high,
+      enableAudio: _hasMicrophonePermission,
+    );
+    _controller = controller;
+    final initialization = controller.initialize();
+    _controllerInitialization = initialization;
 
     try {
-      final doc = await FirebaseFirestore.instance.collection('camera_sessions').doc(code).get();
-      if (doc.exists && doc.data()?['active'] == true) {
-        // Sessão encontrada e ativa
-        if (mounted) setState(() => _isConnecting = false);
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Código inválido ou sessão expirada.')),
-          );
-          _isConnecting = false;
-          _initializeLocalCamera();
-        }
+      await initialization;
+      if (!mounted || generation != _cameraGeneration) return;
+      setState(() {
+        _isInitializing = false;
+        _cameraError = null;
+      });
+    } catch (error) {
+      debugPrint('Erro ao iniciar câmera: $error');
+      if (identical(_controller, controller)) {
+        _controller = null;
+        await controller.dispose();
       }
-    } catch (e) {
-      if (mounted) {
-        _isConnecting = false;
-        _initializeLocalCamera();
+      if (mounted && generation == _cameraGeneration) {
+        setState(() {
+          _isInitializing = false;
+          _cameraError =
+              'Não foi possível iniciar a câmera. Verifique as permissões e tente novamente.';
+        });
+      }
+    } finally {
+      if (identical(_controllerInitialization, initialization)) {
+        _controllerInitialization = null;
       }
     }
   }
 
-  Future<void> _endTransmission() async {
-    _transmissionTimer?.cancel();
-    _transmissionTimer = null;
-    
-    if (_pairingCode != null) {
-      final codeToDelete = _pairingCode;
-      _pairingCode = null; // Limpa localmente primeiro para evitar loops
-      
+  Future<void> _switchCamera() async {
+    if (_isInitializing || _isRecording || _isSaving || _cameras.length < 2) {
+      return;
+    }
+    final nextIndex = (_cameraIndex + 1) % _cameras.length;
+    await _releaseCamera();
+    if (mounted) await _initializeCamera(cameraIndex: nextIndex);
+  }
+
+  Future<void> _releaseCamera() async {
+    final controller = _controller;
+    ++_cameraGeneration;
+    if (controller == null) {
+      if (mounted && _isInitializing) {
+        setState(() => _isInitializing = false);
+      }
+      return;
+    }
+
+    final initialization = _controllerInitialization;
+    if (initialization != null) {
       try {
-        final docRef = FirebaseFirestore.instance.collection('camera_sessions').doc(codeToDelete);
-        await docRef.update({
-          'active': false, 
-          'status': 'desconectado',
-          'lastPing': FieldValue.serverTimestamp()
-        });
-        
-        // Remove o último frame do storage para economizar espaço
-        await FirebaseStorage.instance.ref().child('camera_frames/$codeToDelete.jpg').delete().catchError((_){});
-        debugPrint('Sessão $codeToDelete encerrada e limpa.');
-      } catch (e) {
-        debugPrint('Erro ao limpar sessão: $e');
+        await initialization;
+      } catch (_) {
+        // Initialization errors are already displayed by _openCamera.
       }
     }
+
+    if (identical(_controller, controller)) {
+      if (controller.value.isRecordingVideo) {
+        await _stopAndSave(controller, showFeedback: false);
+      }
+      _controller = null;
+      await controller.dispose();
+    }
+    if (mounted) {
+      setState(() {
+        _isInitializing = false;
+        _isRecording = false;
+      });
+    }
+  }
+
+  Future<void> _toggleRecording() async {
+    final controller = _controller;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _isInitializing ||
+        _isSaving) {
+      return;
+    }
+
+    if (_isRecording) {
+      await _stopAndSave(controller);
+      return;
+    }
+
+    try {
+      await controller.startVideoRecording();
+      if (!mounted) return;
+      _recordingClock = Stopwatch()..start();
+      _recordingTimer?.cancel();
+      _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || _recordingClock == null) return;
+        setState(() => _recordingDuration = _recordingClock!.elapsed);
+      });
+      setState(() {
+        _isRecording = true;
+        _recordingDuration = Duration.zero;
+      });
+    } catch (error) {
+      debugPrint('Erro ao iniciar gravação: $error');
+      _showMessage(
+        'Não foi possível iniciar a gravação: $error',
+        isError: true,
+      );
+    }
+  }
+
+  Future<void> _stopAndSave(
+    CameraController controller, {
+    bool showFeedback = true,
+  }) async {
+    _recordingTimer?.cancel();
+    _recordingTimer = null;
+    _recordingClock?.stop();
+    if (mounted) {
+      setState(() {
+        _isRecording = false;
+        _isSaving = true;
+      });
+    }
+
+    try {
+      final video = await controller.stopVideoRecording();
+      final result = await _videoService.saveVideoLocally(video.path);
+      if (showFeedback && mounted) {
+        if (result.savedToGallery) {
+          _showMessage('Prova salva na galeria do celular e no Alibis.');
+        } else {
+          _showMessage(
+            'Vídeo guardado no Alibis, mas não foi possível copiá-lo para a galeria: ${result.galleryError ?? 'motivo não informado'}.',
+            isError: true,
+          );
+        }
+      }
+    } catch (error) {
+      debugPrint('Erro ao salvar gravação: $error');
+      if (showFeedback && mounted) {
+        _showMessage('Não foi possível salvar o vídeo: $error', isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSaving = false;
+          _recordingDuration = Duration.zero;
+        });
+      }
+    }
+  }
+
+  Future<void> _disposeController(
+    CameraController controller,
+    Future<void>? initialization,
+  ) async {
+    if (initialization != null) {
+      try {
+        await initialization;
+      } catch (_) {
+        // Dispose still needs to run if initialization failed.
+      }
+    }
+    try {
+      if (controller.value.isRecordingVideo) {
+        final video = await controller.stopVideoRecording();
+        await _videoService.saveVideoLocally(video.path);
+      }
+    } catch (error) {
+      debugPrint('Erro ao finalizar gravação ao fechar a câmera: $error');
+    } finally {
+      await controller.dispose();
+    }
+  }
+
+  void _showMessage(String message, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: isError
+              ? Colors.red.shade800
+              : Colors.green.shade700,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+  }
+
+  String _formatDuration(Duration duration) {
+    final hours = duration.inHours.toString().padLeft(2, '0');
+    final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$hours:$minutes:$seconds';
   }
 
   @override
   void dispose() {
-    _endTransmission();
-    _stopRecordingOnExit();
-    _controller?.dispose();
-    _codeController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _stopRecordingOnExit() async {
-    if (_isRecording && _controller != null && _controller!.value.isRecordingVideo) {
-      try {
-        XFile videoFile = await _controller!.stopVideoRecording();
-        await _videoService.saveVideoLocally(videoFile.path);
-        debugPrint('Gravação automática salva ao sair.');
-      } catch (e) {
-        debugPrint('Erro ao salvar gravação automática no dispose: $e');
-      }
+    WidgetsBinding.instance.removeObserver(this);
+    _recordingTimer?.cancel();
+    final controller = _controller;
+    _controller = null;
+    if (controller != null) {
+      unawaited(_disposeController(controller, _controllerInitialization));
     }
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final size = MediaQuery.of(context).size;
+    final controller = _controller;
+    final isCameraReady = controller != null && controller.value.isInitialized;
 
     return Scaffold(
       backgroundColor: Colors.black,
-      extendBodyBehindAppBar: true,
       appBar: AppBar(
-        title: Text(_getTitle(), style: GoogleFonts.inter(fontWeight: FontWeight.w600, fontSize: 18)),
-        backgroundColor: Colors.black.withValues(alpha: 0.4),
-        elevation: 0,
-        foregroundColor: Colors.white,
+        title: Text(
+          'CÂMERA DE PROVAS',
+          style: GoogleFonts.inter(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
         centerTitle: true,
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
         actions: [
-          if (_currentView == CameraView.local) ...[
-            IconButton(
-              icon: const Icon(Icons.qr_code_2_rounded),
-              onPressed: _prepareTransmission,
-              tooltip: 'Gerar QR para meu amigo',
-            ),
-            IconButton(
-              icon: const Icon(Icons.qr_code_scanner_rounded),
-              onPressed: () => setState(() => _currentView = CameraView.scanning),
-              tooltip: 'Escanear celular do amigo',
-            ),
-          ] else
-            IconButton(
-              icon: const Icon(Icons.close),
-              onPressed: _initializeLocalCamera,
-            ),
-          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'Inverter câmera',
+            onPressed:
+                _cameras.length > 1 &&
+                    !_isInitializing &&
+                    !_isRecording &&
+                    !_isSaving
+                ? _switchCamera
+                : null,
+            icon: const Icon(Icons.flip_camera_ios_outlined),
+          ),
         ],
       ),
-      body: Stack(
+      body: Column(
         children: [
-          _buildMainContent(),
-          if (_currentView != CameraView.scanning && _currentView != CameraView.transmitting)
-            _buildOverlays(colorScheme),
-          _buildBottomControls(colorScheme),
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: ColoredBox(
+                color: const Color(0xFF111111),
+                child: isCameraReady
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          CameraPreview(controller),
+                          Positioned(top: 16, left: 16, child: _buildStatus()),
+                          if (_isRecording)
+                            Positioned(
+                              top: 16,
+                              right: 16,
+                              child: Text(
+                                _formatDuration(_recordingDuration),
+                                style: GoogleFonts.shareTech(
+                                  color: Colors.white,
+                                  fontSize: 20,
+                                  shadows: const [
+                                    Shadow(
+                                      color: Colors.black87,
+                                      blurRadius: 8,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      )
+                    : _buildCameraState(),
+              ),
+            ),
+          ),
+          _buildControls(),
         ],
       ),
     );
   }
 
-  String _getTitle() {
-    switch (_currentView) {
-      case CameraView.local: return 'MINHA CÂMERA';
-      case CameraView.scanning: return 'ESCANEAR QR';
-      case CameraView.transmitting: return 'MEU CÓDIGO';
-      case CameraView.remote: return 'MONITORANDO';
+  Widget _buildCameraState() {
+    if (_isInitializing) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: Colors.white),
+            SizedBox(height: 16),
+            Text(
+              'Preparando câmera...',
+              style: TextStyle(color: Colors.white70),
+            ),
+          ],
+        ),
+      );
     }
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.videocam_off_outlined,
+              color: Colors.white70,
+              size: 48,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              _cameraError ?? 'A câmera não está disponível.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: () => unawaited(_initializeCamera()),
+              icon: const Icon(Icons.refresh),
+              label: const Text('Tentar novamente'),
+            ),
+            if (_cameraError?.contains('configurações') ?? false)
+              TextButton(
+                onPressed: openAppSettings,
+                child: const Text('Abrir configurações'),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
-  Widget _buildMainContent() {
-    switch (_currentView) {
-      case CameraView.local:
-        return (_controller?.value.isInitialized ?? false)
-            ? SizedBox.expand(child: CameraPreview(_controller!))
-            : const Center(child: CircularProgressIndicator(color: Colors.white));
-      
-      case CameraView.scanning:
-        return Stack(
+  Widget _buildStatus() {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: _isRecording ? Colors.red.shade700 : Colors.black54,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            MobileScanner(
-              onDetect: (capture) {
-                final List<Barcode> barcodes = capture.barcodes;
-                for (final barcode in barcodes) {
-                  if (barcode.rawValue != null) {
-                    _connectViaCode(barcode.rawValue!);
-                  }
-                }
-              },
+            Icon(
+              _isRecording ? Icons.fiber_manual_record : Icons.videocam,
+              color: Colors.white,
+              size: 14,
             ),
-            Positioned(
-              bottom: 100,
-              left: 40,
-              right: 40,
-              child: Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(15),
+            const SizedBox(width: 7),
+            Text(
+              _isRecording ? 'GRAVANDO' : 'PRONTA',
+              style: GoogleFonts.inter(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.8,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildControls() {
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!_hasMicrophonePermission)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: Text(
+                  'A gravação será feita sem áudio.',
+                  style: TextStyle(color: Colors.white70, fontSize: 12),
                 ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
+              ),
+            if (_isSaving)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(
-                      'OU DIGITE O CÓDIGO',
-                      style: GoogleFonts.inter(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _codeController,
-                      style: GoogleFonts.shareTech(color: Colors.white, fontSize: 24, letterSpacing: 4),
-                      textAlign: TextAlign.center,
-                      keyboardType: TextInputType.number,
-                      maxLength: 6,
-                      decoration: InputDecoration(
-                        counterText: "",
-                        hintText: "000000",
-                        hintStyle: TextStyle(color: Colors.white24),
-                        enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                        focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Colors.blueAccent)),
+                    SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2,
                       ),
-                      onChanged: (val) {
-                        if (val.length == 6) {
-                          _connectViaCode(val);
-                          FocusScope.of(context).unfocus();
-                        }
-                      },
+                    ),
+                    SizedBox(width: 10),
+                    Text(
+                      'Salvando prova na galeria...',
+                      style: TextStyle(color: Colors.white70),
                     ),
                   ],
                 ),
               ),
-            ),
-          ],
-        );
-
-      case CameraView.transmitting:
-        return Stack(
-          children: [
-            // Mantém o preview da câmera ativo (quase invisível) para garantir que o hardware não pause
-            if (_controller != null && _controller!.value.isInitialized)
-              SizedBox.expand(child: Opacity(opacity: 0.01, child: CameraPreview(_controller!))),
-            
-            Container(
-              color: Colors.black.withValues(alpha: 0.9),
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.all(24),
-                  margin: const EdgeInsets.symmetric(horizontal: 40),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(28),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      QrImageView(
-                        data: _pairingCode ?? '000000', 
-                        size: 200,
-                        eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.circle, color: Colors.black),
-                        dataModuleStyle: const QrDataModuleStyle(dataModuleShape: QrDataModuleShape.circle, color: Colors.black),
+            GestureDetector(
+              onTap: _isInitializing || _isSaving ? null : _toggleRecording,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: 76,
+                height: 76,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white, width: 4),
+                ),
+                child: Center(
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 180),
+                    width: _isRecording ? 30 : 58,
+                    height: _isRecording ? 30 : 58,
+                    decoration: BoxDecoration(
+                      color: Colors.red,
+                      borderRadius: BorderRadius.circular(
+                        _isRecording ? 7 : 30,
                       ),
-                      const SizedBox(height: 24),
-                      Text('Código de Pareamento', 
-                           style: GoogleFonts.inter(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 18)),
-                      const SizedBox(height: 16),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: Colors.blueAccent.withValues(alpha: 0.1),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: Colors.blueAccent.withValues(alpha: 0.3)),
-                        ),
-                        child: Text(
-                          _pairingCode ?? '------',
-                          style: GoogleFonts.shareTech(color: Colors.blueAccent, fontSize: 32, letterSpacing: 8),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      Text('Peça para seu amigo escanear ou digitar este código.', 
-                           textAlign: TextAlign.center,
-                           style: GoogleFonts.inter(color: Colors.black54, fontSize: 13)),
-                    ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ],
-        );
-
-      case CameraView.remote:
-        return StreamBuilder<DocumentSnapshot>(
-          stream: FirebaseFirestore.instance.collection('camera_sessions').doc(_remoteSessionId).snapshots(),
-          builder: (context, snapshot) {
-            String? frameUrl;
-            Timestamp? lastUpdate;
-            String status = 'conectando...';
-            
-            if (snapshot.hasData && snapshot.data!.exists) {
-              final data = snapshot.data!.data() as Map<String, dynamic>;
-              frameUrl = data['lastFrameUrl'];
-              lastUpdate = data['lastUpdate'];
-              status = data['status'] ?? 'conectando';
-              if (frameUrl != null) _remoteFrameUrl = frameUrl;
-
-              // Verifica se o transmissor parou de responder (lastPing)
-              final lastPing = data['lastPing'] as Timestamp?;
-              if (lastPing != null) {
-                final diff = DateTime.now().difference(lastPing.toDate()).inSeconds;
-                if (diff > 10) status = 'amigo offline';
-              }
-            }
-
-            return Container(
-              color: Colors.black,
-              child: Center(
-                child: _remoteFrameUrl != null
-                    ? Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Image.network(
-                            _remoteFrameUrl!,
-                            key: ValueKey(lastUpdate?.millisecondsSinceEpoch ?? _remoteFrameUrl),
-                            gaplessPlayback: true,
-                            fit: BoxFit.contain,
-                            errorBuilder: (context, error, stackTrace) => const Icon(Icons.broken_image, color: Colors.white24, size: 50),
-                            loadingBuilder: (context, child, loadingProgress) {
-                              if (loadingProgress == null) return child;
-                              return const Center(child: CircularProgressIndicator(color: Colors.blueAccent));
-                            },
-                          ),
-                          Positioned(
-                            top: 20,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: (status == 'online' ? Colors.green : Colors.orange).withOpacity(0.8),
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                              child: Text(status.toUpperCase(), 
-                                style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
-                            ),
-                          ),
-                        ],
-                      )
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.sensors_rounded, size: 80, color: Colors.blueAccent),
-                          const SizedBox(height: 16),
-                          Text('SINCRONIZANDO SINAL', 
-                               style: GoogleFonts.inter(color: Colors.white, letterSpacing: 2, fontWeight: FontWeight.bold)),
-                          const SizedBox(height: 12),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withOpacity(0.05),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(color: Colors.white10),
-                            ),
-                            child: Text(status.toUpperCase(), 
-                                 style: GoogleFonts.inter(color: Colors.blueAccent, fontSize: 11, fontWeight: FontWeight.w600)),
-                          ),
-                          const SizedBox(height: 24),
-                          Text('CÓDIGO: $_remoteSessionId', 
-                               style: GoogleFonts.shareTech(color: Colors.white70, fontSize: 18)),
-                          const SizedBox(height: 32),
-                          const CircularProgressIndicator(color: Colors.blueAccent, strokeWidth: 2),
-                        ],
-                      ),
-              ),
-            );
-          },
-        );
-    }
-  }
-
-  Widget _buildOverlays(ColorScheme colorScheme) {
-    return Positioned(
-      top: MediaQuery.of(context).padding.top + 60, 
-      left: 20,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: (_currentView == CameraView.remote ? Colors.blue : (_isRecording ? Colors.red : Colors.grey)).withValues(alpha: 0.8),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  _currentView == CameraView.remote 
-                    ? 'MONITORANDO' 
-                    : (_currentView == CameraView.transmitting ? 'TRANSMITINDO' : (_isRecording ? 'GRAVANDO' : 'CÂMERA')),
-                  style: GoogleFonts.inter(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 11, letterSpacing: 1)
-                ),
-              ],
-            ),
-          ),
-          if (_isRecording)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(
-                '00:12:45',
-                style: GoogleFonts.shareTech(color: Colors.white, fontSize: 20, shadows: [const Shadow(blurRadius: 10)]),
+            const SizedBox(height: 10),
+            Text(
+              _isRecording ? 'TOQUE PARA FINALIZAR' : 'TOQUE PARA GRAVAR',
+              style: GoogleFonts.inter(
+                color: Colors.white70,
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.8,
               ),
             ),
-        ],
-      ),
-    );
-  }
-
-  int _currentCameraIndex = 0;
-
-  Future<void> _flipCamera() async {
-    if (cameras.isEmpty) return;
-    _currentCameraIndex = (_currentCameraIndex + 1) % cameras.length;
-    await _controller?.dispose();
-    _controller = CameraController(cameras[_currentCameraIndex], ResolutionPreset.high);
-    try {
-      await _controller!.initialize();
-      if (mounted) setState(() {});
-    } catch (e) {
-      debugPrint('Erro ao alternar câmera: $e');
-    }
-  }
-
-  Future<void> _takeScreenshot() async {
-    if (_controller == null || !_controller!.value.isInitialized) return;
-    try {
-      await _controller!.takePicture();
-      // Em um app real, salvaríamos no Firestore ou na galeria
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Screenshot capturado com sucesso!')),
-        );
-      }
-    } catch (e) {
-      debugPrint('Erro ao capturar screenshot: $e');
-    }
-  }
-
-  Widget _buildBottomControls(ColorScheme colorScheme) {
-    if (_currentView == CameraView.scanning || _currentView == CameraView.transmitting) return const SizedBox();
-    return Positioned(
-      bottom: 0, left: 0, right: 0,
-      child: Container(
-        padding: const EdgeInsets.only(bottom: 40, top: 20),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
-            end: Alignment.topCenter,
-            colors: [Colors.black.withValues(alpha: 0.8), Colors.transparent],
-          ),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            _buildBtn(Icons.mic_none_rounded, 'ÁUDIO'),
-            _buildBtn(Icons.videocam_rounded, 'VÍDEO'),
-            _buildRecordBtn(),
-            _buildBtn(Icons.screenshot_rounded, 'PRINT', onTap: _takeScreenshot),
-            _buildBtn(Icons.flip_camera_ios_rounded, 'INVERTER', onTap: _flipCamera),
           ],
         ),
       ),
     );
   }
+}
 
-  Future<void> _toggleRecording() async {
-    if (_controller == null || !_controller!.value.isInitialized) return;
+class _CameraPermissionException implements Exception {
+  const _CameraPermissionException(this.message);
 
-    if (_isRecording) {
-      try {
-        XFile videoFile = await _controller!.stopVideoRecording();
-        setState(() => _isRecording = false);
-        
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Salvando vídeo no celular...')),
-          );
-        }
+  final String message;
 
-        await _videoService.saveVideoLocally(videoFile.path);
-        
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Vídeo salvo com sucesso na galeria do app!'), backgroundColor: Colors.green),
-          );
-        }
-      } catch (e) {
-        debugPrint('Erro ao salvar vídeo: $e');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Erro ao salvar vídeo localmente.'), backgroundColor: Colors.red),
-          );
-        }
-      }
-    } else {
-      try {
-        await _controller!.startVideoRecording();
-        setState(() => _isRecording = true);
-      } catch (e) {
-        debugPrint('Erro ao iniciar gravação: $e');
-      }
-    }
-  }
-
-  Widget _buildRecordBtn() {
-    return GestureDetector(
-      onTap: _toggleRecording,
-      child: Container(
-        padding: const EdgeInsets.all(4),
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(color: Colors.white, width: 3),
-        ),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          width: 60,
-          height: 60,
-          decoration: BoxDecoration(
-            color: Colors.red,
-            borderRadius: BorderRadius.circular(_isRecording ? 8 : 30),
-          ),
-          child: Icon(_isRecording ? Icons.stop : Icons.play_arrow, color: Colors.white, size: 30),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBtn(IconData icon, String label, {VoidCallback? onTap}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 50,
-            height: 50,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.15),
-              shape: BoxShape.circle,
-            ),
-            child: Icon(icon, color: Colors.white, size: 24),
-          ),
-          const SizedBox(height: 8),
-          Text(label, style: GoogleFonts.inter(color: Colors.white70, fontSize: 9, fontWeight: FontWeight.w600, letterSpacing: 0.5)),
-        ],
-      ),
-    );
-  }
+  @override
+  String toString() => message;
 }

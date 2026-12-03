@@ -14,30 +14,43 @@ class LocationService {
     // Test if location services are enabled.
     serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
-      return Future.error('Location services are disabled.');
+      await Geolocator.openLocationSettings();
+      return Future.error('Serviço de localização (GPS) desativado. Por favor, ative o GPS.');
     }
 
     permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
       permission = await Geolocator.requestPermission();
       if (permission == LocationPermission.denied) {
-        return Future.error('Location permissions are denied');
+        return Future.error('Permissão de localização negada.');
       }
     }
     
     if (permission == LocationPermission.deniedForever) {
       return Future.error(
-        'Location permissions are permanently denied, we cannot request permissions.');
+        'Permissão de localização permanentemente negada nas configurações do dispositivo.');
     } 
+
+    try {
+      final lastPos = await Geolocator.getLastKnownPosition();
+      if (lastPos != null) {
+        await _updateLocationInFirestore(lastPos);
+      }
+    } catch (e) {
+      debugPrint('Erro ao obter última posição conhecida: $e');
+    }
 
     _positionStreamSubscription = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.high,
         distanceFilter: 10, // Updates every 10 meters
       ),
-    ).listen((Position position) {
-      _updateLocationInFirestore(position);
-    });
+    ).listen(
+      (Position position) {
+        _updateLocationInFirestore(position);
+      },
+      onError: (e) => debugPrint('Erro na transmissão de GPS: $e'),
+    );
   }
 
   void stopTracking() {

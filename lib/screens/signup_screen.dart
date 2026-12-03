@@ -4,6 +4,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:math' as math;
 import '../services/notification_service.dart';
+import '../services/firebase_error_localizer.dart';
 
 class SignupScreen extends StatefulWidget {
   const SignupScreen({super.key});
@@ -16,7 +17,8 @@ class _SignupScreenState extends State<SignupScreen> {
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
-  final TextEditingController _confirmPasswordController = TextEditingController();
+  final TextEditingController _confirmPasswordController =
+      TextEditingController();
 
   bool _isLoading = false;
   bool _obscurePassword = true;
@@ -103,7 +105,10 @@ class _SignupScreenState extends State<SignupScreen> {
     }
 
     if (!_isValidEmail(email)) {
-      _showSnackBar('Por favor, use um e-mail válido (ex: @gmail.com)', Colors.red);
+      _showSnackBar(
+        'Por favor, use um e-mail válido (ex: @gmail.com)',
+        Colors.red,
+      );
       return;
     }
 
@@ -120,26 +125,26 @@ class _SignupScreenState extends State<SignupScreen> {
     setState(() => _isLoading = true);
 
     try {
-      UserCredential userCredential = await FirebaseAuth.instance.createUserWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
+      UserCredential userCredential = await FirebaseAuth.instance
+          .createUserWithEmailAndPassword(email: email, password: password);
 
       if (userCredential.user != null) {
         await userCredential.user!.updateDisplayName(name);
-        
+
         // Criar documento do usuário no Firestore com foto padrão
-        await FirebaseFirestore.instance.collection('users').doc(userCredential.user!.uid).set({
-          'uid': userCredential.user!.uid,
-          'nome': name,
-          'email': email,
-          'photoUrl': 'https://firebasestorage.googleapis.com/v0/b/alibis-pro.appspot.com/o/defaults%2Fdefault_avatar.png?alt=media', // Exemplo de URL padrão
-          'latitude': -23.5505,
-          'longitude': -46.6333,
-          'is_sos_active': false,
-          'createdAt': FieldValue.serverTimestamp(),
-          'trustedContacts': [],
-        });
+        await FirebaseFirestore.instance
+            .collection('users')
+            .doc(userCredential.user!.uid)
+            .set({
+              'uid': userCredential.user!.uid,
+              'nome': name,
+              'email': email,
+              'latitude': -23.5505,
+              'longitude': -46.6333,
+              'is_sos_active': false,
+              'createdAt': FieldValue.serverTimestamp(),
+              'trustedContacts': [],
+            });
 
         // Atualizar Token de Notificação após cadastro (sem travar)
         NotificationService.updateToken();
@@ -150,7 +155,7 @@ class _SignupScreenState extends State<SignupScreen> {
         Navigator.pop(context);
       }
     } on FirebaseAuthException catch (e) {
-      _showSnackBar('Erro: ${e.message}', Colors.red);
+      _showSnackBar(localizeFirebaseAuthError(e.code), Colors.red);
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -158,7 +163,11 @@ class _SignupScreenState extends State<SignupScreen> {
 
   void _showSnackBar(String message, Color color) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), backgroundColor: color, duration: const Duration(seconds: 2)),
+      SnackBar(
+        content: Text(message),
+        backgroundColor: color,
+        duration: const Duration(seconds: 2),
+      ),
     );
   }
 
@@ -214,14 +223,15 @@ class _SignupScreenState extends State<SignupScreen> {
                   Container(
                     padding: const EdgeInsets.all(25),
                     decoration: BoxDecoration(
-                      color: colorScheme.surfaceContainer, // Usando surfaceContainer para consistência com Login
+                      color: colorScheme
+                          .surfaceContainer, // Usando surfaceContainer para consistência com Login
                       borderRadius: BorderRadius.circular(24),
                       boxShadow: [
                         BoxShadow(
                           color: Colors.black.withValues(alpha: 0.05),
                           blurRadius: 20,
                           offset: const Offset(0, 10),
-                        )
+                        ),
                       ],
                     ),
                     child: Column(
@@ -235,7 +245,11 @@ class _SignupScreenState extends State<SignupScreen> {
                           ),
                         ),
                         const SizedBox(height: 25),
-                        _buildField('Nome Completo', _nameController, colorScheme),
+                        _buildField(
+                          'Nome Completo',
+                          _nameController,
+                          colorScheme,
+                        ),
                         const SizedBox(height: 12),
                         _buildField('E-mail', _emailController, colorScheme),
                         _buildEmailSuggestions(_emailController, colorScheme),
@@ -246,7 +260,9 @@ class _SignupScreenState extends State<SignupScreen> {
                           colorScheme,
                           isPassword: true,
                           obscure: _obscurePassword,
-                          onToggle: () => setState(() => _obscurePassword = !_obscurePassword),
+                          onToggle: () => setState(
+                            () => _obscurePassword = !_obscurePassword,
+                          ),
                         ),
                         if (_passwordController.text.isNotEmpty) ...[
                           const SizedBox(height: 8),
@@ -255,7 +271,8 @@ class _SignupScreenState extends State<SignupScreen> {
                               Expanded(
                                 child: LinearProgressIndicator(
                                   value: _strength,
-                                  backgroundColor: colorScheme.primary.withValues(alpha: 0.1),
+                                  backgroundColor: colorScheme.primary
+                                      .withValues(alpha: 0.1),
                                   color: _strengthColor,
                                   minHeight: 4,
                                 ),
@@ -298,7 +315,12 @@ class _SignupScreenState extends State<SignupScreen> {
                     ),
                   ),
                   const SizedBox(height: 40),
-                  _buildButton('CADASTRAR', _isLoading, _handleSignup, colorScheme),
+                  _buildButton(
+                    'CADASTRAR',
+                    _isLoading,
+                    _handleSignup,
+                    colorScheme,
+                  ),
                   const SizedBox(height: 20),
                 ],
               ),
@@ -309,24 +331,42 @@ class _SignupScreenState extends State<SignupScreen> {
     );
   }
 
-  Widget _buildField(String hint, TextEditingController controller, ColorScheme colorScheme, {bool isPassword = false, bool obscure = false, VoidCallback? onToggle}) {
+  Widget _buildField(
+    String hint,
+    TextEditingController controller,
+    ColorScheme colorScheme, {
+    bool isPassword = false,
+    bool obscure = false,
+    VoidCallback? onToggle,
+  }) {
     return Container(
+      height: 52,
       decoration: BoxDecoration(
         color: colorScheme.primary.withValues(alpha: 0.05),
         borderRadius: BorderRadius.circular(12),
       ),
+      alignment: Alignment.center,
       padding: const EdgeInsets.symmetric(horizontal: 15),
       child: TextField(
         controller: controller,
         obscureText: isPassword ? obscure : false,
+        textAlignVertical: TextAlignVertical.center,
         style: GoogleFonts.shareTech(fontSize: 16),
         decoration: InputDecoration(
           border: InputBorder.none,
+          isDense: true,
+          contentPadding: EdgeInsets.zero,
           hintText: hint,
-          hintStyle: GoogleFonts.shareTech(color: colorScheme.primary.withValues(alpha: 0.3)),
+          hintStyle: GoogleFonts.shareTech(
+            color: colorScheme.primary.withValues(alpha: 0.3),
+          ),
           suffixIcon: isPassword && onToggle != null
               ? IconButton(
-                  icon: Icon(obscure ? Icons.visibility : Icons.visibility_off, size: 20, color: colorScheme.primary.withValues(alpha: 0.5)),
+                  icon: Icon(
+                    obscure ? Icons.visibility : Icons.visibility_off,
+                    size: 20,
+                    color: colorScheme.primary.withValues(alpha: 0.5),
+                  ),
                   onPressed: onToggle,
                 )
               : null,
@@ -335,8 +375,16 @@ class _SignupScreenState extends State<SignupScreen> {
     );
   }
 
-  Widget _buildEmailSuggestions(TextEditingController controller, ColorScheme colorScheme) {
-    final domains = ['@gmail.com', '@hotmail.com', '@outlook.com', '@yahoo.com'];
+  Widget _buildEmailSuggestions(
+    TextEditingController controller,
+    ColorScheme colorScheme,
+  ) {
+    final domains = [
+      '@gmail.com',
+      '@hotmail.com',
+      '@outlook.com',
+      '@yahoo.com',
+    ];
     return ListenableBuilder(
       listenable: controller,
       builder: (context, child) {
@@ -359,11 +407,16 @@ class _SignupScreenState extends State<SignupScreen> {
                       );
                     },
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
                       decoration: BoxDecoration(
                         color: colorScheme.primary.withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: colorScheme.primary.withValues(alpha: 0.2)),
+                        border: Border.all(
+                          color: colorScheme.primary.withValues(alpha: 0.2),
+                        ),
                       ),
                       child: Text(
                         domain,
@@ -384,7 +437,12 @@ class _SignupScreenState extends State<SignupScreen> {
     );
   }
 
-  Widget _buildButton(String label, bool loading, VoidCallback onTap, ColorScheme colorScheme) {
+  Widget _buildButton(
+    String label,
+    bool loading,
+    VoidCallback onTap,
+    ColorScheme colorScheme,
+  ) {
     return SizedBox(
       width: double.infinity,
       height: 60,
@@ -393,7 +451,9 @@ class _SignupScreenState extends State<SignupScreen> {
         style: ElevatedButton.styleFrom(
           backgroundColor: colorScheme.primary,
           foregroundColor: colorScheme.onPrimary,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
           elevation: 4,
         ),
         child: loading

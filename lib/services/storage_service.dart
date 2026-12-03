@@ -26,32 +26,38 @@ class StorageService {
       if (image == null) return null;
 
       File file = File(image.path);
-      String fileName = 'profile_${user.uid}.jpg';
-      
+      // Use a new object for each upload so the image provider cannot reuse a
+      // cached response for the previous profile photo.
+      String fileName =
+          'profile_${user.uid}_${DateTime.now().millisecondsSinceEpoch}.jpg';
+
       // Upload para o Firebase Storage
-      Reference ref = _storage.ref().child('users/${user.uid}/profile/$fileName');
-      
+      Reference ref = _storage.ref().child(
+        'users/${user.uid}/profile/$fileName',
+      );
+
       // Metadata para forçar content type e evitar cache excessivo se necessário
       SettableMetadata metadata = SettableMetadata(contentType: 'image/jpeg');
-      
+
       UploadTask uploadTask = ref.putFile(file, metadata);
-      
+
       TaskSnapshot snapshot = await uploadTask;
       String downloadUrl = await snapshot.ref.getDownloadURL();
 
       // Atualiza o perfil no Firebase Auth
       await user.updatePhotoURL(downloadUrl);
+      await user.reload();
 
-      // Atualiza o documento no Firestore
-      await _firestore.collection('users').doc(user.uid).update({
+      // Atualiza o documento no Firestore (usando set com merge)
+      await _firestore.collection('users').doc(user.uid).set({
         'photoUrl': downloadUrl,
-      });
+      }, SetOptions(merge: true));
 
       debugPrint('Foto de perfil atualizada: $downloadUrl');
       return downloadUrl;
     } catch (e) {
       debugPrint('Erro no upload da foto: $e');
-      return null;
+      rethrow;
     }
   }
 
@@ -61,21 +67,27 @@ class StorageService {
 
     File file = File(filePath);
     String fileName = 'video_${DateTime.now().millisecondsSinceEpoch}.mp4';
-    
+
     try {
       // Upload para o Firebase Storage
-      Reference ref = _storage.ref().child('users/${user.uid}/videos/$fileName');
+      Reference ref = _storage.ref().child(
+        'users/${user.uid}/videos/$fileName',
+      );
       UploadTask uploadTask = ref.putFile(file);
-      
+
       TaskSnapshot snapshot = await uploadTask;
       String downloadUrl = await snapshot.ref.getDownloadURL();
 
       // Salva a referência no Firestore
-      await _firestore.collection('users').doc(user.uid).collection('videos').add({
-        'url': downloadUrl,
-        'name': fileName,
-        'timestamp': FieldValue.serverTimestamp(),
-      });
+      await _firestore
+          .collection('users')
+          .doc(user.uid)
+          .collection('videos')
+          .add({
+            'url': downloadUrl,
+            'name': fileName,
+            'timestamp': FieldValue.serverTimestamp(),
+          });
 
       debugPrint('Upload concluído: $downloadUrl');
       return downloadUrl;

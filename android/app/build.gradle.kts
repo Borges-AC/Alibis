@@ -44,6 +44,32 @@ android {
     }
 }
 
+android.applicationVariants.all {
+    val variantName = name
+    outputs.all {
+        val apkOutput = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
+        apkOutput.outputFileName = if (variantName == "release") {
+            "alibis.apk"
+        } else {
+            "alibis-$variantName.apk"
+        }
+    }
+}
+
+val copyReleaseApkAsAlibis = tasks.register("copyReleaseApkAsAlibis") {
+    doLast {
+        val source = rootProject.file("../build/app/outputs/flutter-apk/app-release.apk")
+        if (!source.isFile) {
+            throw GradleException("Release APK not found: $source")
+        }
+        source.copyTo(File(source.parentFile, "alibis.apk"), overwrite = true)
+    }
+}
+
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    finalizedBy(copyReleaseApkAsAlibis)
+}
+
 flutter {
     source = "../.."
 }
