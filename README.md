@@ -2,13 +2,11 @@
 
 Project mobile Alibis.
 
-## Acesso administrativo
+## Acesso à galeria de evidências
 
-A galeria de evidências e as regras do Firestore exigem a custom claim
-`admin: true` no token do Firebase Authentication. Configure essa claim para
-os usuários administradores com o Firebase Admin SDK em um ambiente confiável;
-nunca configure claims administrativas no cliente. Depois de alterar a claim,
-o usuário deve renovar o token (por exemplo, sair e entrar novamente).
+A galeria de evidências é restrita a contas administrativas. A autorização é
+validada pelo Firebase Authentication por meio de uma custom claim (`admin:
+true`) e aplicada também nas regras do Firestore.
 
 ## Getting Started
 
