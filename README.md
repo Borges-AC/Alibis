@@ -2,6 +2,14 @@
 
 Project mobile Alibis.
 
+## Acesso administrativo
+
+A galeria de evidências e as regras do Firestore exigem a custom claim
+`admin: true` no token do Firebase Authentication. Configure essa claim para
+os usuários administradores com o Firebase Admin SDK em um ambiente confiável;
+nunca configure claims administrativas no cliente. Depois de alterar a claim,
+o usuário deve renovar o token (por exemplo, sair e entrar novamente).
+
 ## Getting Started
 
 This project is a starting point for a Flutter application.

@@ -1,18 +1,22 @@
 rules_version = '2';
 service cloud.firestore {
+  function isAdmin() {
+    return request.auth != null
+      && request.auth.token.get('admin', false) == true;
+  }
+
   match /databases/{database}/documents {
 
     // REGRAS DO ESP32 (EVIDÊNCIAS) - Mantidas intactas
     match /evidencias/{registro} {
-      allow read: if request.auth != null
-                  && request.auth.token.email == 'alibisdev@gmail.com';
+      allow read: if isAdmin();
       // Só um cliente autenticado (nem que anonimamente) cria.
       allow create: if request.auth != null
                     && request.resource.data.fields.keys().hasAll(['device_id', 'sha256']);
 
       // Permite ao administrador renomear o nome exibido sem alterar os dados da evidência.
       allow update: if request.auth != null
-                    && request.auth.token.email == 'alibisdev@gmail.com'
+                    && isAdmin()
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['display_name']);
       allow delete: if false;
 

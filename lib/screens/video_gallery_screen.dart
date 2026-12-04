@@ -16,6 +16,15 @@ class VideoGalleryScreen extends StatefulWidget {
 
 class _VideoGalleryScreenState extends State<VideoGalleryScreen> {
   final EvidenceService _evidenceService = EvidenceService();
+  late final Future<bool> _adminAccess = _hasAdminClaim();
+
+  Future<bool> _hasAdminClaim() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return false;
+
+    final token = await user.getIdTokenResult();
+    return token.claims?['admin'] == true;
+  }
 
   Future<void> _renameEvidence(EvidenceVideo evidence) async {
     final controller = TextEditingController(
@@ -99,131 +108,142 @@ class _VideoGalleryScreenState extends State<VideoGalleryScreen> {
         elevation: 0,
         centerTitle: true,
       ),
-      body:
-          FirebaseAuth.instance.currentUser?.email?.toLowerCase() !=
-              'alibisdev@gmail.com'
-          ? _buildUnauthorizedState(colorScheme)
-          : StreamBuilder<List<EvidenceVideo>>(
-              stream: _evidenceService.watchVideos(),
-              builder: (context, snapshot) {
-                if (snapshot.hasError) {
-                  return _buildMessage(
-                    colorScheme,
-                    'Não foi possível carregar as evidências.',
-                    Icons.cloud_off,
-                  );
-                }
-                if (!snapshot.hasData) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                final videos = snapshot.data!;
-                if (videos.isEmpty) {
-                  return _buildMessage(
-                    colorScheme,
-                    'Nenhuma evidência de vídeo encontrada',
-                    Icons.video_library_outlined,
-                  );
-                }
+      body: FutureBuilder<bool>(
+        future: _adminAccess,
+        builder: (context, accessSnapshot) {
+          if (accessSnapshot.hasError) {
+            return _buildMessage(
+              colorScheme,
+              'Não foi possível verificar o acesso administrativo.',
+              Icons.cloud_off,
+            );
+          }
+          if (accessSnapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (accessSnapshot.data != true) {
+            return _buildUnauthorizedState(colorScheme);
+          }
 
-                return GridView.builder(
-                  padding: const EdgeInsets.all(24),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 2,
-                    crossAxisSpacing: 20,
-                    mainAxisSpacing: 20,
-                    childAspectRatio: 0.8,
-                  ),
-                  itemCount: videos.length,
-                  itemBuilder: (context, index) {
-                    final evidence = videos[index];
-                    final fileName = evidence.displayName?.isNotEmpty == true
-                        ? evidence.displayName!
-                        : 'Evidência ${evidence.id}';
-                    final isProcessing =
-                        evidence.conversionStatus == 'processing';
-                    final hasConversionError =
-                        evidence.conversionStatus == 'error';
-                    final canPlay = evidence.url.isNotEmpty;
-
-                    return GestureDetector(
-                      onTap: !canPlay || isProcessing || hasConversionError
-                          ? null
-                          : () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (context) =>
-                                      VideoPlayerScreen.network(
-                                        videoUrl: evidence.url,
-                                        title: fileName,
-                                        isAvi: evidence.isAvi,
-                                      ),
-                                ),
-                              );
-                            },
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: colorScheme.surfaceContainer,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Expanded(
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(12),
-                                child: EvidenceThumbnail(
-                                  url: evidence.url,
-                                  evidenceId: evidence.id,
-                                  isAvi: evidence.isAvi,
-                                  iconSize: 42,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                              child: Text(
-                                fileName,
-                                textAlign: TextAlign.center,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.inter(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              isProcessing
-                                  ? 'Convertendo para MP4...'
-                                  : hasConversionError
-                                  ? 'Falha na conversão'
-                                  : evidence.isAvi &&
-                                        !evidence.hasConvertedVideo
-                                  ? 'Converter no celular'
-                                  : evidence.status,
-                              style: GoogleFonts.inter(
-                                fontSize: 11,
-                                color: colorScheme.primary,
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Renomear vídeo',
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.edit_outlined, size: 18),
-                              onPressed: () => _renameEvidence(evidence),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
+          return StreamBuilder<List<EvidenceVideo>>(
+            stream: _evidenceService.watchVideos(),
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return _buildMessage(
+                  colorScheme,
+                  'Não foi possível carregar as evidências.',
+                  Icons.cloud_off,
                 );
-              },
-            ),
+              }
+              if (!snapshot.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final videos = snapshot.data!;
+              if (videos.isEmpty) {
+                return _buildMessage(
+                  colorScheme,
+                  'Nenhuma evidência de vídeo encontrada',
+                  Icons.video_library_outlined,
+                );
+              }
+
+              return GridView.builder(
+                padding: const EdgeInsets.all(24),
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  crossAxisSpacing: 20,
+                  mainAxisSpacing: 20,
+                  childAspectRatio: 0.8,
+                ),
+                itemCount: videos.length,
+                itemBuilder: (context, index) {
+                  final evidence = videos[index];
+                  final fileName = evidence.displayName?.isNotEmpty == true
+                      ? evidence.displayName!
+                      : 'Evidência ${evidence.id}';
+                  final isProcessing =
+                      evidence.conversionStatus == 'processing';
+                  final hasConversionError =
+                      evidence.conversionStatus == 'error';
+                  final canPlay = evidence.url.isNotEmpty;
+
+                  return GestureDetector(
+                    onTap: !canPlay || isProcessing || hasConversionError
+                        ? null
+                        : () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => VideoPlayerScreen.network(
+                                  videoUrl: evidence.url,
+                                  title: fileName,
+                                  isAvi: evidence.isAvi,
+                                ),
+                              ),
+                            );
+                          },
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainer,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Expanded(
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(12),
+                              child: EvidenceThumbnail(
+                                url: evidence.url,
+                                evidenceId: evidence.id,
+                                isAvi: evidence.isAvi,
+                                iconSize: 42,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            child: Text(
+                              fileName,
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.inter(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            isProcessing
+                                ? 'Convertendo para MP4...'
+                                : hasConversionError
+                                ? 'Falha na conversão'
+                                : evidence.isAvi && !evidence.hasConvertedVideo
+                                ? 'Converter no celular'
+                                : evidence.status,
+                            style: GoogleFonts.inter(
+                              fontSize: 11,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Renomear vídeo',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.edit_outlined, size: 18),
+                            onPressed: () => _renameEvidence(evidence),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          );
+        },
+      ),
     );
   }
 
