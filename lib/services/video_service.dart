@@ -1,3 +1,5 @@
+// Copyright 2026 Artur Borges de Carvalho
+// SPDX-License-Identifier: Apache-2.0
 import 'dart:io';
 
 import 'package:device_info_plus/device_info_plus.dart';

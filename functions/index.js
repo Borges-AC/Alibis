@@ -1,3 +1,5 @@
+// Copyright 2026 Artur Borges de Carvalho
+// SPDX-License-Identifier: Apache-2.0
 const functions = require('firebase-functions');
 const admin = require('firebase-admin');
 const axios = require('axios');

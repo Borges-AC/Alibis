@@ -2,6 +2,16 @@
 
 Project mobile Alibis.
 
+## Licença e atribuição
+
+O código original deste projeto está licenciado sob Apache-2.0. Consulte
+`LICENSE` e `NOTICE`. Os arquivos de código-fonte próprios também identificam
+seu titular e a licença para que esses avisos permaneçam junto ao código caso
+o arquivo `LICENSE` seja separado do restante do projeto.
+
+Ao redistribuir o projeto ou obras derivadas, preserve os avisos de direitos
+autorais e forneça uma cópia da licença, conforme os termos da Apache-2.0.
+
 ## Acesso à galeria de evidências
 
 A galeria de evidências é restrita a contas administrativas. A autorização é

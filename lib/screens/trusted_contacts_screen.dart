@@ -1,3 +1,5 @@
+// Copyright 2026 Artur Borges de Carvalho
+// SPDX-License-Identifier: Apache-2.0
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';

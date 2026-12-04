@@ -1,3 +1,5 @@
+// Copyright 2026 Artur Borges de Carvalho
+// SPDX-License-Identifier: Apache-2.0
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 

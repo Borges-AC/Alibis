@@ -1,3 +1,5 @@
+// Copyright 2026 Artur Borges de Carvalho
+// SPDX-License-Identifier: Apache-2.0
 String localizeFirebaseAuthError(String code) {
   const messages = <String, String>{
     'invalid-email': 'O e-mail informado é inválido.',
